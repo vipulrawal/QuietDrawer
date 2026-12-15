@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -45,8 +46,10 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -64,12 +67,26 @@ import com.example.R
 import com.example.data.local.NotificationEntity
 import com.example.service.LaunchResult
 import com.example.service.NotificationLauncher
+import com.example.ui.NotificationAppGroup
 import com.example.ui.QuietDrawerViewModel
 import com.example.ui.components.MultiSelectSwipeArchiveBar
 import com.example.ui.components.PermissionSetupBanner
 import com.example.ui.components.SwipeableAppGroupFooter
 import com.example.ui.components.SwipeableAppGroupHeader
 import com.example.ui.components.SwipeableNotificationRow
+import kotlinx.coroutines.delay
+
+private sealed interface PendingBottomGroupAction {
+    data class ArchiveFromFooter(
+        val archivedPackage: String,
+        val nextPackage: String?,
+        val previousPackage: String?,
+    ) : PendingBottomGroupAction
+
+    data class CollapseFromFooter(
+        val collapsedPackage: String,
+    ) : PendingBottomGroupAction
+}
 
 @Composable
 fun InboxScreen(
@@ -87,6 +104,45 @@ fun InboxScreen(
     val collapsedPackages by viewModel.collapsedPackages.collectAsStateWithLifecycle()
 
     var showSearch by rememberSaveable { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    var pendingBottomAction by remember { mutableStateOf<PendingBottomGroupAction?>(null) }
+
+    LaunchedEffect(pendingBottomAction, groups, collapsedPackages, hasAccess) {
+        val action = pendingBottomAction ?: return@LaunchedEffect
+        when (action) {
+            is PendingBottomGroupAction.ArchiveFromFooter -> {
+                if (groups.any { it.packageName == action.archivedPackage }) {
+                    // Wait for Room to emit the updated list without the archived group
+                    delay(1_500L)
+                    pendingBottomAction = null
+                    return@LaunchedEffect
+                }
+                val targetIndex = action.nextPackage?.let { nextPkg ->
+                    computeGroupHeaderIndex(nextPkg, hasAccess, groups, collapsedPackages)
+                } ?: action.previousPackage?.let { prevPkg ->
+                    computeGroupHeaderIndex(prevPkg, hasAccess, groups, collapsedPackages)
+                } ?: 0
+                listState.scrollToItem(index = targetIndex, scrollOffset = 0)
+                pendingBottomAction = null
+            }
+
+            is PendingBottomGroupAction.CollapseFromFooter -> {
+                if (action.collapsedPackage !in collapsedPackages) {
+                    delay(1_500L)
+                    pendingBottomAction = null
+                    return@LaunchedEffect
+                }
+                val targetIndex = computeGroupHeaderIndex(
+                    targetPackageName = action.collapsedPackage,
+                    hasAccess = hasAccess,
+                    groups = groups,
+                    collapsedPackages = collapsedPackages,
+                ) ?: 0
+                listState.scrollToItem(index = targetIndex, scrollOffset = 0)
+                pendingBottomAction = null
+            }
+        }
+    }
 
     BackHandler(enabled = isSelectionMode) {
         viewModel.clearSelection()
@@ -291,6 +347,7 @@ fun InboxScreen(
 
             // Main Inbox Content
             LazyColumn(
+                state = listState,
                 contentPadding = PaddingValues(bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier
@@ -337,8 +394,10 @@ fun InboxScreen(
                         }
                     }
 
-                    groups.forEach { group ->
+                    groups.forEachIndexed { groupIndex, group ->
                         val isExpanded = group.packageName !in collapsedPackages
+                        val nextPackage = groups.getOrNull(groupIndex + 1)?.packageName
+                        val previousPackage = groups.getOrNull(groupIndex - 1)?.packageName
 
                         item(key = "group_${group.packageName}") {
                             SwipeableAppGroupHeader(
@@ -409,8 +468,20 @@ fun InboxScreen(
                                     SwipeableAppGroupFooter(
                                         group = group,
                                         isSelectionMode = isSelectionMode,
-                                        onCollapseGroup = { viewModel.toggleGroupExpanded(group.packageName) },
-                                        onArchiveGroup = { viewModel.archiveGroup(group.packageName, group.appName) },
+                                        onCollapseGroup = {
+                                            pendingBottomAction = PendingBottomGroupAction.CollapseFromFooter(
+                                                collapsedPackage = group.packageName,
+                                            )
+                                            viewModel.toggleGroupExpanded(group.packageName)
+                                        },
+                                        onArchiveGroup = {
+                                            pendingBottomAction = PendingBottomGroupAction.ArchiveFromFooter(
+                                                archivedPackage = group.packageName,
+                                                nextPackage = nextPackage,
+                                                previousPackage = previousPackage,
+                                            )
+                                            viewModel.archiveGroup(group.packageName, group.appName)
+                                        },
                                     )
                                 }
                             }
@@ -424,6 +495,34 @@ fun InboxScreen(
             }
         }
     }
+}
+
+private fun computeGroupHeaderIndex(
+    targetPackageName: String,
+    hasAccess: Boolean,
+    groups: List<NotificationAppGroup>,
+    collapsedPackages: Set<String>,
+): Int? {
+    if (groups.isEmpty()) return null
+    var index = 0
+    if (!hasAccess) index += 1 // permission_banner
+    index += 1 // sort_caption
+
+    groups.forEachIndexed { groupIdx, group ->
+        if (group.packageName == targetPackageName) {
+            return if (groupIdx == 0) 0 else index
+        }
+        index += 1 // group header
+        val isExpanded = group.packageName !in collapsedPackages
+        if (isExpanded) {
+            index += group.notifications.size
+            if (group.notifications.size > 5) {
+                index += 1 // group footer
+            }
+        }
+        index += 1 // group spacer
+    }
+    return null
 }
 
 @Composable

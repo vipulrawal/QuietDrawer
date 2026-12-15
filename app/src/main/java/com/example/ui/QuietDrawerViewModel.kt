@@ -19,6 +19,7 @@ import com.example.data.prefs.UserPreferences
 import com.example.service.QuietNotificationListenerService
 import com.example.ui.util.TimeFormatter
 import com.example.update.UpdateCheckResult
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -318,6 +319,11 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
     private val _updateCheckResult = MutableStateFlow<UpdateCheckResult>(UpdateCheckResult.Idle)
     val updateCheckResult: StateFlow<UpdateCheckResult> = _updateCheckResult.asStateFlow()
 
+    private val _pendingUpdateDialog = MutableStateFlow<UpdateCheckResult.UpdateAvailable?>(null)
+    val pendingUpdateDialog: StateFlow<UpdateCheckResult.UpdateAvailable?> = _pendingUpdateDialog.asStateFlow()
+
+    private val dailyUpdateCheckInFlight = AtomicBoolean(false)
+
     init {
         refreshInstalledApps()
     }
@@ -331,6 +337,45 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
         refreshNotificationAccess()
         _isIgnoringBatteryOptimizations.value = checkIgnoringBatteryOptimizations(app)
         QuietNotificationListenerService.ensureConnectedAndRehydrate(app)
+        maybeRunDailyUpdateCheck()
+    }
+
+    fun dismissUpdateDialog() {
+        _pendingUpdateDialog.value = null
+    }
+
+    private fun maybeRunDailyUpdateCheck() {
+        if (!dailyUpdateCheckInFlight.compareAndSet(false, true)) return
+        viewModelScope.launch {
+            try {
+                val prefs = prefsRepo.getSnapshot()
+                val sourceUrl = prefs.updateFeedUrl.trim()
+                if (sourceUrl.isBlank()) return@launch
+
+                val now = System.currentTimeMillis()
+                val lastChecked = prefs.lastUpdateCheckAt ?: 0L
+                if (lastChecked > 0L && (now - lastChecked) < DAILY_UPDATE_CHECK_INTERVAL_MS) {
+                    return@launch
+                }
+
+                when (val result = updateChecker.checkForUpdates(sourceUrl)) {
+                    is UpdateCheckResult.UpdateAvailable -> {
+                        prefsRepo.setLastUpdateCheckAt(now)
+                        _updateCheckResult.value = result
+                        _pendingUpdateDialog.value = result
+                    }
+                    is UpdateCheckResult.UpToDate -> {
+                        prefsRepo.setLastUpdateCheckAt(now)
+                        if (_updateCheckResult.value is UpdateCheckResult.Idle) {
+                            _updateCheckResult.value = result
+                        }
+                    }
+                    else -> Unit
+                }
+            } finally {
+                dailyUpdateCheckInFlight.set(false)
+            }
+        }
     }
 
     private fun checkIgnoringBatteryOptimizations(context: Context): Boolean {
@@ -610,7 +655,11 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
         viewModelScope.launch {
             prefsRepo.setUpdateFeedUrl(sourceUrl)
             _updateCheckResult.value = UpdateCheckResult.Checking
-            _updateCheckResult.value = updateChecker.checkForUpdates(sourceUrl)
+            val result = updateChecker.checkForUpdates(sourceUrl)
+            _updateCheckResult.value = result
+            if (result is UpdateCheckResult.UpdateAvailable || result is UpdateCheckResult.UpToDate) {
+                prefsRepo.setLastUpdateCheckAt(System.currentTimeMillis())
+            }
         }
     }
 
@@ -843,5 +892,9 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
             updateFeedUrl = backup.preferences.updateFeedUrl,
         )
         return "Restored $restoredFilters app rules & $restoredNotifs notifications from $sourceLabel"
+    }
+
+    companion object {
+        private const val DAILY_UPDATE_CHECK_INTERVAL_MS = 24L * 60L * 60L * 1000L
     }
 }

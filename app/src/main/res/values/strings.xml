@@ -111,6 +111,11 @@
     <string name="settings_release_page">Release</string>
     <string name="settings_direct_apk_hint">Downloads %1$s directly (no unzipping). Tap Open once finished to update in place.</string>
     <string name="settings_update_info_note">QuietDrawer uses a stable package ID so installing any future signed release APK updates in-place without losing your filters or history.</string>
+    <string name="update_dialog_title">Update available</string>
+    <string name="update_dialog_version">QuietDrawer %1$s is ready to install.</string>
+    <string name="update_dialog_version_sized">QuietDrawer %1$s (%2$s) is ready to install.</string>
+    <string name="update_dialog_now">Update now</string>
+    <string name="update_dialog_later">Update later</string>
 
     <!-- Google Sign-In & Drive Backup -->
     <string name="settings_backup_section">Google Account &amp; Drive Backup</string>

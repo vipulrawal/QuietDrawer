@@ -28,6 +28,7 @@ data class UserPreferences(
     val signedInEmail: String? = null,
     val signedInDisplayName: String? = null,
     val lastDriveBackupAt: Long? = null,
+    val lastUpdateCheckAt: Long? = null,
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -43,6 +44,7 @@ class UserPreferencesRepository(private val context: Context) {
         val SIGNED_IN_EMAIL = stringPreferencesKey("signed_in_email")
         val SIGNED_IN_DISPLAY_NAME = stringPreferencesKey("signed_in_display_name")
         val LAST_DRIVE_BACKUP_AT = longPreferencesKey("last_drive_backup_at")
+        val LAST_UPDATE_CHECK_AT = longPreferencesKey("last_update_check_at")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.userPreferencesDataStore.data.map { prefs ->
@@ -57,6 +59,7 @@ class UserPreferencesRepository(private val context: Context) {
             signedInEmail = prefs[Keys.SIGNED_IN_EMAIL]?.takeIf { it.isNotBlank() },
             signedInDisplayName = prefs[Keys.SIGNED_IN_DISPLAY_NAME]?.takeIf { it.isNotBlank() },
             lastDriveBackupAt = prefs[Keys.LAST_DRIVE_BACKUP_AT]?.takeIf { it > 0L },
+            lastUpdateCheckAt = prefs[Keys.LAST_UPDATE_CHECK_AT]?.takeIf { it > 0L },
         )
     }
 
@@ -113,6 +116,12 @@ class UserPreferencesRepository(private val context: Context) {
             } else {
                 prefs[Keys.LAST_DRIVE_BACKUP_AT] = timestampMs
             }
+        }
+    }
+
+    suspend fun setLastUpdateCheckAt(timestampMs: Long) {
+        context.userPreferencesDataStore.edit { prefs ->
+            prefs[Keys.LAST_UPDATE_CHECK_AT] = timestampMs
         }
     }
 

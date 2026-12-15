@@ -1,24 +1,36 @@
 package com.example.ui
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Inbox
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -31,14 +43,17 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -55,6 +70,7 @@ import com.example.ui.screens.FiltersScreen
 import com.example.ui.screens.InboxScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.theme.QuietDrawerTheme
+import com.example.update.UpdateChecker
 
 object QuietDrawerRoutes {
     const val INBOX = "inbox"
@@ -104,8 +120,10 @@ private val NAV_ITEMS = listOf(
 
 @Composable
 fun QuietDrawerApp(viewModel: QuietDrawerViewModel) {
+    val context = LocalContext.current
     val prefs by viewModel.userPreferences.collectAsStateWithLifecycle()
     val inboxCount by viewModel.inboxCount.collectAsStateWithLifecycle()
+    val pendingUpdate by viewModel.pendingUpdateDialog.collectAsStateWithLifecycle()
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         viewModel.onAppResumed()
@@ -240,6 +258,100 @@ fun QuietDrawerApp(viewModel: QuietDrawerViewModel) {
                     }
                 }
             }
+        }
+
+        val availableUpdate = pendingUpdate
+        if (availableUpdate != null) {
+            val formattedSize = UpdateChecker.formatApkSize(availableUpdate.apkSizeBytes)
+            val downloadUrl = availableUpdate.apkDownloadUrl ?: availableUpdate.releaseUrl
+            val hasDirectApk = !availableUpdate.apkDownloadUrl.isNullOrBlank()
+            AlertDialog(
+                onDismissRequest = viewModel::dismissUpdateDialog,
+                icon = {
+                    Icon(
+                        imageVector = Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                },
+                title = {
+                    Text(
+                        text = stringResource(R.string.update_dialog_title),
+                        style = MaterialTheme.typography.headlineSmall,
+                    )
+                },
+                text = {
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                    ) {
+                        Text(
+                            text = if (formattedSize != null) {
+                                stringResource(
+                                    R.string.update_dialog_version_sized,
+                                    availableUpdate.latestVersion,
+                                    formattedSize,
+                                )
+                            } else {
+                                stringResource(
+                                    R.string.update_dialog_version,
+                                    availableUpdate.latestVersion,
+                                )
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        if (availableUpdate.releaseNotes.isNotBlank()) {
+                            Text(
+                                text = availableUpdate.releaseNotes,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 8,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (hasDirectApk) {
+                            Text(
+                                text = stringResource(
+                                    R.string.settings_direct_apk_hint,
+                                    availableUpdate.apkFileName ?: "QuietDrawer.apk",
+                                ),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = viewModel::dismissUpdateDialog,
+                        modifier = Modifier.testTag("update_dialog_later_button"),
+                    ) {
+                        Text(text = stringResource(R.string.update_dialog_later))
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            viewModel.dismissUpdateDialog()
+                            val opened = UpdateChecker.openReleaseUrl(context, downloadUrl)
+                            if (!opened) {
+                                viewModel.emitFeedbackMessage("Could not open update download link")
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.testTag("update_dialog_now_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(text = stringResource(R.string.update_dialog_now))
+                    }
+                },
+            )
         }
     }
 }
