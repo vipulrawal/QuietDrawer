@@ -92,6 +92,9 @@ interface NotificationDao {
     @Query("DELETE FROM filtered_notifications WHERE id = :id")
     suspend fun deleteById(id: Long)
 
+    @Query("SELECT DISTINCT sbnKey FROM filtered_notifications WHERE isArchived = 0")
+    suspend fun getActiveSbnKeys(): List<String>
+
     @Query("SELECT DISTINCT sbnKey FROM filtered_notifications WHERE isArchived = 1")
     suspend fun getArchivedSbnKeys(): List<String>
 

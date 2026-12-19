@@ -18,10 +18,13 @@ import com.example.QuietDrawerApplication
 import com.example.R
 import com.example.data.local.AppFilterEntity
 import com.example.data.local.NotificationEntity
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +54,7 @@ class QuietNotificationListenerService : NotificationListenerService() {
         Log.i(TAG, "QuietNotificationListenerService connected")
         serviceScope.launch {
             rehydrateLiveIntentsInternal()
+            sweepActiveStatusBarInternal()
         }
     }
 
@@ -83,8 +87,21 @@ class QuietNotificationListenerService : NotificationListenerService() {
         val notification = sbn.notification ?: return
         val extras = notification.extras
 
-        // Ignore Android's container group summary notifications to avoid duplicate rows
+        val app = application as? QuietDrawerApplication ?: return
+
+        // Avoid inserting duplicate rows for group summaries, but clean up orphaned ghost headers
+        // once all child notifications for a filtered app have been hidden from the shade.
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) {
+            if (sbn.packageName != packageName) {
+                val prefs = app.preferencesRepository.getSnapshot()
+                if (prefs.filteringEnabled) {
+                    val allowInStatusBar = app.database.appFilterDao().isAllowedInStatusBar(sbn.packageName) ?: false
+                    if (!allowInStatusBar) {
+                        delay(SUMMARY_CLEANUP_DELAY_MS)
+                        cancelOrphanedGroupSummaries(sbn.packageName, sbn.groupKey)
+                    }
+                }
+            }
             return
         }
 
@@ -92,8 +109,6 @@ class QuietNotificationListenerService : NotificationListenerService() {
         if (sbn.packageName == packageName && !isTestNotification) {
             return
         }
-
-        val app = application as? QuietDrawerApplication ?: return
         val prefs = app.preferencesRepository.getSnapshot()
         if (!prefs.filteringEnabled && !isTestNotification) {
             return
@@ -156,6 +171,7 @@ class QuietNotificationListenerService : NotificationListenerService() {
             val archivedCutoff = existingAny.archivedAt ?: existingAny.postedAt
             if (sbn.postTime <= archivedCutoff) {
                 cancelSafely(sbn.key)
+                cancelOrphanedGroupSummaries(sbn.packageName, sbn.groupKey)
                 return
             }
         }
@@ -212,24 +228,146 @@ class QuietNotificationListenerService : NotificationListenerService() {
             bubbleIntent = bubbleIntent,
         )
 
-        hideFromStatusBar(sbn.key)
+        hideFromStatusBar(sbn, app)
     }
 
     /**
-     * Hides the notification from Android's status bar using [snoozeNotification] on API 26+
-     * so the originating app's deleteIntent is NOT triggered and the live [PendingIntent]
-     * stays preserved inside Android's system NotificationManagerService across process kills.
+     * Hides the notification from Android's status bar/drawer using [snoozeNotification] on API 26+
+     * so the originating app's deleteIntent is NOT triggered and live [PendingIntent]s stay
+     * preserved inside Android's NotificationManagerService.
+     *
+     * Because [snoozeNotification] is a void IPC that silently fails when Android hits
+     * `CONCURRENT_SNOOZE_LIMIT = 500` or rejects a notification, we ALWAYS verify that the
+     * notification actually left [activeNotifications] and fall back to [cancelNotification]
+     * if it is still visible, then clean up any orphaned group summary header.
      */
-    private fun hideFromStatusBar(sbnKey: String) {
+    private suspend fun hideFromStatusBar(sbn: StatusBarNotification, app: QuietDrawerApplication) {
+        val sbnKey = sbn.key
+        var usedCancelFallback = false
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try {
+            pruneSnoozedPoolIfNeeded(app, force = false)
+
+            val snoozeIssued = try {
                 snoozeNotification(sbnKey, SNOOZE_DURATION_MS)
-                return
+                true
             } catch (e: Exception) {
-                Log.w(TAG, "snoozeNotification failed for $sbnKey, falling back to cancel: ${e.message}")
+                Log.w(TAG, "snoozeNotification threw for $sbnKey, falling back to cancel: ${e.message}")
+                false
             }
+
+            if (snoozeIssued) {
+                delay(HIDE_VERIFY_DELAY_MS)
+                val stillActive = try {
+                    activeNotifications?.firstOrNull { it.key == sbnKey }
+                } catch (_: Exception) {
+                    null
+                }
+                if (stillActive != null && stillActive.postTime <= sbn.postTime) {
+                    Log.w(TAG, "snoozeNotification did not hide $sbnKey (still active); falling back to cancel")
+                    pruneSnoozedPoolIfNeeded(app, force = true)
+                    cancelSafely(sbnKey)
+                    usedCancelFallback = true
+                }
+            } else {
+                cancelSafely(sbnKey)
+                usedCancelFallback = true
+            }
+        } else {
+            cancelSafely(sbnKey)
+            usedCancelFallback = true
         }
-        cancelSafely(sbnKey)
+
+        if (usedCancelFallback) {
+            delay(SUMMARY_CLEANUP_DELAY_MS)
+        }
+        cancelOrphanedGroupSummaries(sbn.packageName, sbn.groupKey)
+    }
+
+    /**
+     * Prevents Android's SnoozeHelper from hitting its hard CONCURRENT_SNOOZE_LIMIT (500),
+     * after which snoozeNotification() silently drops requests and leaves alerts in the shade.
+     */
+    private suspend fun pruneSnoozedPoolIfNeeded(app: QuietDrawerApplication, force: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastPruneAtMs.get()) < SNOOZE_PRUNE_THROTTLE_MS) return
+        if (!isPruning.compareAndSet(false, true)) return
+        try {
+            lastPruneAtMs.set(now)
+
+            val snoozed = try {
+                snoozedNotifications?.toList().orEmpty()
+            } catch (e: Exception) {
+                Log.w(TAG, "Unable to inspect snoozedNotifications for pruning: ${e.message}")
+                return
+            }
+            if (snoozed.size < SNOOZE_PRUNE_THRESHOLD && !force) return
+
+            val activeInboxKeys = try {
+                app.database.notificationDao().getActiveSbnKeys().toHashSet()
+            } catch (_: Exception) {
+                emptySet()
+            }
+
+            // Phase 1: Cancel any snoozed notifications that are no longer in the active Inbox
+            val staleEntries = snoozed.filter { it.key !in activeInboxKeys }
+            var remainingCount = snoozed.size
+            for (stale in staleEntries) {
+                cancelSafely(stale.key)
+                remainingCount--
+            }
+
+            // Phase 2: If still above hard cap, cancel the oldest snoozed entries to stay safely below 500
+            if (remainingCount >= SNOOZE_HARD_CAP) {
+                val oldestActive = snoozed
+                    .filter { it.key in activeInboxKeys }
+                    .sortedBy { it.postTime }
+                val toEvictCount = remainingCount - SNOOZE_TARGET_AFTER_PRUNE
+                for (entry in oldestActive.take(maxOf(0, toEvictCount))) {
+                    cancelSafely(entry.key)
+                }
+            }
+        } finally {
+            isPruning.set(false)
+        }
+    }
+
+    /**
+     * Removes lingering empty group summary notifications from a filtered package once
+     * all of its non-summary child notifications have been hidden from the status bar.
+     */
+    private fun cancelOrphanedGroupSummaries(targetPackage: String, targetGroupKey: String?) {
+        if (targetGroupKey.isNullOrBlank()) return
+        val active = try {
+            activeNotifications?.toList().orEmpty()
+        } catch (_: Exception) {
+            return
+        }
+        val inSameGroup = active.filter {
+            it.packageName == targetPackage && it.groupKey == targetGroupKey
+        }
+        if (inSameGroup.isEmpty()) return
+
+        val hasActiveChild = inSameGroup.any {
+            (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) == 0
+        }
+        if (!hasActiveChild) {
+            inSameGroup
+                .filter { (it.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0 }
+                .forEach { summary -> cancelSafely(summary.key) }
+        }
+    }
+
+    private suspend fun sweepActiveStatusBarInternal() {
+        val active = try {
+            activeNotifications?.toList().orEmpty()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        for (sbn in active) {
+            processNotification(sbn)
+        }
     }
 
     private fun cancelSafely(sbnKey: String) {
@@ -452,6 +590,16 @@ class QuietNotificationListenerService : NotificationListenerService() {
         private const val TEST_CHANNEL_ID = "quietdrawer_test_channel"
         private const val EXTRA_IS_TEST_NOTIFICATION = "com.example.EXTRA_IS_TEST_NOTIFICATION"
         private const val SNOOZE_DURATION_MS = 24L * 60L * 60L * 1000L // 24 hours
+        private const val HIDE_VERIFY_DELAY_MS = 250L
+        private const val SUMMARY_CLEANUP_DELAY_MS = 180L
+        private const val ARCHIVE_CLEANUP_DELAY_MS = 15_000L // After Snackbar Undo window
+        private const val SNOOZE_PRUNE_THRESHOLD = 250
+        private const val SNOOZE_HARD_CAP = 350
+        private const val SNOOZE_TARGET_AFTER_PRUNE = 300
+        private const val SNOOZE_PRUNE_THROTTLE_MS = 15_000L
+
+        private val lastPruneAtMs = AtomicLong(0L)
+        private val isPruning = AtomicBoolean(false)
 
         @Volatile
         private var activeInstance: QuietNotificationListenerService? = null
@@ -482,6 +630,7 @@ class QuietNotificationListenerService : NotificationListenerService() {
             } else {
                 instance.serviceScope.launch {
                     instance.rehydrateLiveIntentsInternal()
+                    instance.sweepActiveStatusBarInternal()
                 }
             }
         }
@@ -516,19 +665,26 @@ class QuietNotificationListenerService : NotificationListenerService() {
         }
 
         /**
+         * Releases snoozed notifications shortly after archival (once the Undo window expires)
+         * so Android's SnoozeHelper pool stays well below its 500-notification cap.
+         */
+        fun scheduleArchivedSnoozeCleanup(archivedIds: Collection<Long>) {
+            val instance = activeInstance ?: return
+            if (archivedIds.isEmpty()) return
+            instance.serviceScope.launch {
+                delay(ARCHIVE_CLEANUP_DELAY_MS)
+                val app = instance.application as? QuietDrawerApplication ?: return@launch
+                instance.pruneSnoozedPoolIfNeeded(app, force = true)
+            }
+        }
+
+        /**
          * Sweeps any currently visible status-bar notifications from filtered apps into the Inbox.
          */
         fun sweepActiveStatusBar() {
             val instance = activeInstance ?: return
             instance.serviceScope.launch {
-                val active = try {
-                    instance.activeNotifications?.toList().orEmpty()
-                } catch (_: Exception) {
-                    emptyList()
-                }
-                for (sbn in active) {
-                    instance.processNotification(sbn)
-                }
+                instance.sweepActiveStatusBarInternal()
             }
         }
 

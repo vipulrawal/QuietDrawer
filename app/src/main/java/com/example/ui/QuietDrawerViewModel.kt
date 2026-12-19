@@ -496,6 +496,7 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
                 next
             }
             if (archived.isNotEmpty()) {
+                QuietNotificationListenerService.scheduleArchivedSnoozeCleanup(archived)
                 _events.emit(
                     UiFeedbackEvent.ArchivedWithUndo(
                         message = "Archived notification from ${item.appName}",
@@ -520,6 +521,7 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
                     next
                 }
                 val label = if (archived.size == 1) "1 notification" else "${archived.size} notifications"
+                QuietNotificationListenerService.scheduleArchivedSnoozeCleanup(archived)
                 _events.emit(
                     UiFeedbackEvent.ArchivedWithUndo(
                         message = "Archived $label from $appName",
@@ -539,6 +541,7 @@ class QuietDrawerViewModel(application: Application) : AndroidViewModel(applicat
             clearSelection()
             if (archived.isNotEmpty()) {
                 val label = if (archived.size == 1) "1 notification" else "${archived.size} notifications"
+                QuietNotificationListenerService.scheduleArchivedSnoozeCleanup(archived)
                 _events.emit(
                     UiFeedbackEvent.ArchivedWithUndo(
                         message = "Archived $label",
